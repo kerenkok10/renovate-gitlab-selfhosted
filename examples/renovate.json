@@ -1,0 +1,5 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["local>my-group/renovate-runner//renovate/default"],
+  "ignoreDeps": ["some-package-you-pin-on-purpose"]
+}

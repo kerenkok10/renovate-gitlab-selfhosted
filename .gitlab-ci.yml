@@ -1,0 +1,111 @@
+stages:
+  - lint
+  - renovate
+
+variables:
+  RENOVATE_IMAGE: renovate/renovate:latest
+
+renovate-config-validator:
+  stage: lint
+  image:
+    name: ${RENOVATE_IMAGE}
+    entrypoint: [""]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $DOCKER_PRUNE == "true"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes:
+        - renovate/**/*
+        - examples/renovate.json
+  script:
+    - renovate-config-validator renovate/config.js
+    - renovate-config-validator renovate/default.json examples/renovate.json
+
+renovate:
+  stage: renovate
+  image:
+    name: ${RENOVATE_IMAGE}
+    entrypoint: [""]
+  resource_group: renovate
+  timeout: 3h
+  variables:
+    RENOVATE_CONFIG_FILE: $CI_PROJECT_DIR/renovate/config.js
+    RENOVATE_BASE_DIR: /tmp/renovate
+    LOG_LEVEL: info
+  rules:
+    - if: '$DOCKER_PRUNE == "true"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+  script:
+    - |
+      if [ -z "$RENOVATE_TOKEN" ]; then
+        echo "RENOVATE_TOKEN is not set. Add it under Settings > CI/CD > Variables."
+        echo "If the variable is Protected, $CI_COMMIT_REF_NAME must be a protected branch."
+        exit 1
+      fi
+    - renovate
+
+runner-docker-prune:
+  stage: lint
+  image: python:3.12-slim
+  timeout: 1h
+  variables:
+    GIT_STRATEGY: none
+  rules:
+    - if: '$DOCKER_PRUNE == "true"'
+  script:
+    - df -h /
+    - |
+      python3 - <<'EOF'
+      import http.client
+      import json
+      import socket
+      import urllib.parse
+
+
+      class UnixConnection(http.client.HTTPConnection):
+          def __init__(self, path):
+              super().__init__("localhost", timeout=3000)
+              self.socket_path = path
+
+          def connect(self):
+              self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              self.sock.connect(self.socket_path)
+
+
+      def call(method, url):
+          conn = UnixConnection("/var/run/docker.sock")
+          conn.request(method, url)
+          resp = conn.getresponse()
+          body = resp.read()
+          if resp.status >= 300:
+              raise SystemExit(f"{method} {url} -> {resp.status} {body[:300]!r}")
+          return json.loads(body or b"{}")
+
+
+      def gb(n):
+          return f"{(n or 0) / 1e9:.1f} GB"
+
+
+      def usage(label):
+          df = call("GET", "/system/df")
+          images = sum(i.get("Size", 0) for i in df.get("Images") or [])
+          containers = sum(c.get("SizeRw", 0) or 0 for c in df.get("Containers") or [])
+          cache = sum(b.get("Size", 0) for b in df.get("BuildCache") or [])
+          volumes = sum((v.get("UsageData") or {}).get("Size", 0) for v in df.get("Volumes") or [])
+          print(f"{label}: images {gb(images)} | containers {gb(containers)} | build cache {gb(cache)} | volumes {gb(volumes)} (not touched)")
+
+
+      usage("Before")
+      steps = [
+          ("stopped containers", "/containers/prune"),
+          ("unused images", "/images/prune?filters=" + urllib.parse.quote(json.dumps({"dangling": ["false"]}))),
+          ("build cache", "/build/prune?all=true"),
+      ]
+      for label, url in steps:
+          result = call("POST", url)
+          print(f"Removed {label}: {gb(result.get('SpaceReclaimed'))}")
+      usage("After")
+      EOF
+    - df -h /
